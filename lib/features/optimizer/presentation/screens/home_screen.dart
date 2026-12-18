@@ -2,9 +2,11 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../logic/optimizer_controller.dart';
+import 'wa_web_relay_screen.dart';
 
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
@@ -14,8 +16,39 @@ class HomeScreen extends ConsumerStatefulWidget {
 }
 
 class _HomeScreenState extends ConsumerState<HomeScreen> {
+  static const String _waPhonePrefKey = 'whats4k_target_wa_phone';
+
   VideoPlayerController? _previewController;
   String? _loadedPath;
+  final TextEditingController _phoneController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSavedPhone();
+  }
+
+  Future<void> _loadSavedPhone() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(_waPhonePrefKey) ?? '';
+    if (!mounted) return;
+    _phoneController.text = saved;
+  }
+
+  Future<void> _savePhone(String value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_waPhonePrefKey, value.trim());
+  }
+
+  /// Ubah format 08xxx / +62 8xxx / 62-8xxx menjadi 628xxx
+  String _normalizeWaPhone(String raw) {
+    final digits = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.isEmpty) return '';
+    if (digits.startsWith('0')) {
+      return '62${digits.substring(1)}';
+    }
+    return digits;
+  }
 
   Future<void> _loadPreview(File? file) async {
     if (file == null || file.path == _loadedPath) return;
@@ -35,6 +68,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   @override
   void dispose() {
     _previewController?.dispose();
+    _phoneController.dispose();
     super.dispose();
   }
 
@@ -48,6 +82,32 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
     final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
     return '$m:$s';
+  }
+
+  void _openWaWebRelay({List<String> videoPaths = const []}) {
+    final normalizedPhone = _normalizeWaPhone(_phoneController.text);
+
+    if (videoPaths.isNotEmpty && normalizedPhone.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Isi nomor WA pribadimu dulu biar otomatis masuk ke chat diri sendiri.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => WaWebRelayScreen(
+          videoPaths: videoPaths,
+          targetPhone: normalizedPhone.isEmpty ? null : normalizedPhone,
+          autoSend: true,
+        ),
+      ),
+    );
   }
 
   @override
@@ -87,6 +147,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'Buka WA Web Relay',
+            icon: const Icon(Icons.open_in_browser, size: 22),
+            onPressed: () => _openWaWebRelay(),
+          ),
           if (state.inputFile != null && !isProcessing)
             TextButton.icon(
               onPressed: controller.pickVideo,
@@ -102,7 +167,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           _buildPreviewCard(state, controller),
           const SizedBox(height: 16),
 
-          // 2. Info Auto-HD Engine (tanpa perlu pilih preset)
+          // 2. Info Auto-HD Engine
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             decoration: BoxDecoration(
@@ -152,9 +217,76 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               onChanged: isProcessing ? null : controller.toggleAutoSplit,
             ),
           ),
+          const SizedBox(height: 12),
+
+          // 4. Input Nomor WA Pribadi (tersimpan otomatis)
+          Container(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+            decoration: BoxDecoration(
+              color: const Color(0xFF111114),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFF27272A)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Nomor WA Pribadi (Auto-Kirim)',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Tersimpan otomatis • Ketik 08xxx atau 628xxx untuk buka chat diri sendiri',
+                  style: TextStyle(fontSize: 12, color: Color(0xFFA1A1AA)),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _phoneController,
+                  enabled: !isProcessing,
+                  keyboardType: TextInputType.phone,
+                  onChanged: _savePhone,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    color: Color(0xFFFAFAFA),
+                  ),
+                  decoration: InputDecoration(
+                    hintText: 'Contoh: 0822xxxxxxxx',
+                    hintStyle: const TextStyle(
+                      fontSize: 13,
+                      color: Color(0xFF71717A),
+                    ),
+                    prefixIcon: const Icon(
+                      Icons.phone_outlined,
+                      size: 18,
+                      color: Color(0xFF22C55E),
+                    ),
+                    isDense: true,
+                    filled: true,
+                    fillColor: const Color(0xFF09090B),
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 12,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: const BorderSide(color: Color(0xFF27272A)),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: const BorderSide(color: Color(0xFF27272A)),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: const BorderSide(color: Color(0xFF22C55E)),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
           const SizedBox(height: 20),
 
-          // 4. Progress / Error / Result
+          // 5. Progress / Error / Result
           if (isProcessing) _buildProgressBox(state, controller),
           if (state.status == OptimizerStatus.error &&
               state.errorMessage != null)
@@ -164,7 +296,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
           const SizedBox(height: 16),
 
-          // 5. Tombol 1-Klik Utama
+          // 6. Tombol 1-Klik Utama
           if (!isProcessing)
             SizedBox(
               height: 52,
@@ -391,6 +523,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Widget _buildResultBox(OptimizerState state, OptimizerController controller) {
+    final allPaths = state.outputFiles.map((f) => f.path).toList();
+    final clipCount = allPaths.length;
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -410,7 +545,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               ),
               const SizedBox(width: 8),
               Text(
-                'Siap Upload (${state.outputFiles.length} klip HD)',
+                'Siap Upload ($clipCount klip HD)',
                 style: const TextStyle(fontWeight: FontWeight.w700),
               ),
             ],
@@ -443,6 +578,30 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               icon: const Icon(Icons.save_alt, size: 18),
               label: Text(
                 state.isSaving ? 'Menyimpan...' : 'Simpan ke Galeri',
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            height: 44,
+            child: OutlinedButton.icon(
+              onPressed: allPaths.isEmpty
+                  ? null
+                  : () => _openWaWebRelay(videoPaths: allPaths),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFFFAFAFA),
+                side: const BorderSide(color: Color(0xFF22C55E)),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              icon: const Icon(Icons.send, size: 18),
+              label: Text(
+                clipCount > 1
+                    ? 'Kirim $clipCount Klip HD via WA Web'
+                    : 'Kirim HD via WA Web',
                 style: const TextStyle(fontWeight: FontWeight.w700),
               ),
             ),

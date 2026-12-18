@@ -37,8 +37,6 @@ class OptimizerState {
     this.isSaving = false,
   });
 
-  bool get isLandscape => inputResolution.width > inputResolution.height;
-
   OptimizerState copyWith({
     File? inputFile,
     int? inputSizeBytes,
@@ -125,7 +123,8 @@ class OptimizerController extends Notifier<OptimizerState> {
       final results = await _engine.optimizeAutoHd(
         inputPath: file.path,
         duration: state.inputDuration,
-        isLandscape: state.isLandscape,
+        sourceWidth: state.inputResolution.width.round(),
+        sourceHeight: state.inputResolution.height.round(),
         autoSplit: state.autoSplit,
         splitSeconds: 60,
         onProgress: (p) {

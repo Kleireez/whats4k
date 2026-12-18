@@ -19,6 +19,8 @@ class _RunResult {
   });
 }
 
+enum _AudioMode { aacSynced, aacBasic, none }
+
 class FfmpegMediaEngine {
   Future<Directory> _getJobsRoot() async {
     final tempDir = await getTemporaryDirectory();
@@ -44,6 +46,14 @@ class FfmpegMediaEngine {
     await FFmpegKit.cancel();
   }
 
+  void _cleanDir(Directory dir) {
+    for (final entity in dir.listSync()) {
+      try {
+        entity.deleteSync(recursive: true);
+      } catch (_) {}
+    }
+  }
+
   List<String> _buildArgs({
     required String inputPath,
     required String outputPattern,
@@ -53,20 +63,25 @@ class FfmpegMediaEngine {
     required int bufSizeKbps,
     required bool shouldSplit,
     required int splitSeconds,
-    required bool copyAudio,
+    required _AudioMode audioMode,
   }) {
     final args = <String>[
       '-y',
+      '-fflags',
+      '+genpts+discardcorrupt',
       '-err_detect',
       'ignore_err',
       '-i',
       inputPath,
       '-map',
       '0:v:0',
-      '-map',
-      '0:a:0?',
+      if (audioMode != _AudioMode.none) ...['-map', '0:a:0?'],
+      '-map_metadata',
+      '-1',
+      '-sn',
+      '-dn',
       '-max_muxing_queue_size',
-      '2048',
+      '4096',
       '-sws_flags',
       'lanczos',
       '-vf',
@@ -77,8 +92,12 @@ class FfmpegMediaEngine {
       'high',
       '-level',
       '4.1',
+      '-tag:v',
+      'avc1',
       '-pix_fmt',
       'yuv420p',
+      '-color_range',
+      'tv',
       '-colorspace',
       'bt709',
       '-color_primaries',
@@ -86,21 +105,42 @@ class FfmpegMediaEngine {
       '-color_trc',
       'bt709',
       '-preset',
-      'fast',
+      'medium',
       '-crf',
       '$crf',
       '-maxrate',
       '${videoMaxKbps}k',
       '-bufsize',
       '${bufSizeKbps}k',
+      '-g',
+      '30',
+      '-keyint_min',
+      '30',
+      '-sc_threshold',
+      '40',
     ];
 
-    if (copyAudio) {
-      // Salin audio asli tanpa decode/resample (bebas error auto_aresample & kualitas utuh)
-      args.addAll(['-c:a', 'copy']);
-    } else {
-      // Fallback aman untuk file non-AAC (misal MKV/WebM) tanpa memaksa -ar / -ac
-      args.addAll(['-c:a', 'aac', '-b:a', '128k']);
+    switch (audioMode) {
+      case _AudioMode.aacSynced:
+        args.addAll([
+          '-af',
+          'aresample=async=1:first_pts=0',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-ar',
+          '48000',
+          '-ac',
+          '2',
+        ]);
+        break;
+      case _AudioMode.aacBasic:
+        args.addAll(['-c:a', 'aac', '-b:a', '128k', '-ac', '2']);
+        break;
+      case _AudioMode.none:
+        args.add('-an');
+        break;
     }
 
     if (shouldSplit) {
@@ -203,7 +243,8 @@ class FfmpegMediaEngine {
   Future<List<File>> optimizeAutoHd({
     required String inputPath,
     required Duration duration,
-    required bool isLandscape,
+    required int sourceWidth,
+    required int sourceHeight,
     bool autoSplit = true,
     int splitSeconds = 60,
     void Function(double progress)? onProgress,
@@ -221,61 +262,43 @@ class FfmpegMediaEngine {
     final shouldSplit = autoSplit && (totalSec > splitSeconds);
     final effectiveClipSec = shouldSplit ? splitSeconds : totalSec;
 
-    const targetMaxBytes = 18 * 1024 * 1024;
+    // Target bitrate tajam tapi tetap aman di bawah batas ukuran HD WhatsApp (~15 MB per klip)
+    const targetMaxBytes = 15 * 1024 * 1024;
     final totalKbps = ((targetMaxBytes * 8) / effectiveClipSec / 1000).round();
-    final videoMaxKbps = (totalKbps - 128).clamp(2400, 5500);
-    final bufSizeKbps = videoMaxKbps * 2;
-    final crf = effectiveClipSec <= 30 ? 19 : 20;
+    final videoMaxKbps = (totalKbps - 128).clamp(2400, 4000);
+    final bufSizeKbps = (videoMaxKbps * 1.4).round();
+    const crf = 18;
 
     final outputPattern = shouldSplit
         ? p.join(jobDir.path, 'whats4k_part_%03d.mp4')
         : p.join(jobDir.path, 'whats4k_hd.mp4');
 
-    const maxShortSide = 1080;
-    final scaleFilter = isLandscape
-        ? "scale=-2:'trunc(min($maxShortSide,ih)/2)*2'"
-        : "scale='trunc(min($maxShortSide,iw)/2)*2':-2";
+    // Pakai iw/ih langsung dari FFmpeg setelah auto-rotate supaya video potret tidak menyusut
+    const scaleFilter =
+        "scale=w='if(gt(iw,ih),min(1920,iw),min(1080,iw))':"
+        "h='if(gt(iw,ih),min(1080,ih),min(1920,ih))':"
+        'force_original_aspect_ratio=decrease:force_divisible_by=2';
 
     final vf = [
       scaleFilter,
       'fps=30',
-      'eq=contrast=1.02:saturation=1.05',
-      'unsharp=3:3:0.38:3:3:0.0',
+      'unsharp=3:3:0.30:3:3:0.0',
+      'format=yuv420p',
     ].join(',');
 
-    // Tahap 1: Copy audio asli (paling cepat & bebas bug auto_aresample)
-    final primaryArgs = _buildArgs(
-      inputPath: inputPath,
-      outputPattern: outputPattern,
-      vf: vf,
-      crf: crf,
-      videoMaxKbps: videoMaxKbps,
-      bufSizeKbps: bufSizeKbps,
-      shouldSplit: shouldSplit,
-      splitSeconds: splitSeconds,
-      copyAudio: true,
-    );
+    // Pass 1: Audio AAC + sinkronisasi timestamp (paling stabil)
+    // Pass 2: Audio AAC polos (tetap mempertahankan suara bila filter audio bermasalah)
+    // Pass 3: Tanpa audio hanya jika track audio sumber benar-benar rusak
+    const passes = [_AudioMode.aacSynced, _AudioMode.aacBasic, _AudioMode.none];
 
-    var result = await _executePass(
-      args: primaryArgs,
-      totalMs: totalMs,
-      onProgress: onProgress,
-    );
-
-    if (result.cancelled) {
-      throw 'Proses kompresi dibatalkan.';
-    }
-
-    // Tahap 2 (Fallback otomatis jika format audio sumber tidak bisa di-copy ke MP4)
-    if (!result.success) {
-      for (final entity in jobDir.listSync()) {
-        try {
-          entity.deleteSync(recursive: true);
-        } catch (_) {}
+    _RunResult? lastResult;
+    for (int i = 0; i < passes.length; i++) {
+      if (i > 0) {
+        _cleanDir(jobDir);
+        onProgress?.call(0.0);
       }
-      onProgress?.call(0.0);
 
-      final fallbackArgs = _buildArgs(
+      final args = _buildArgs(
         inputPath: inputPath,
         outputPattern: outputPattern,
         vf: vf,
@@ -284,11 +307,11 @@ class FfmpegMediaEngine {
         bufSizeKbps: bufSizeKbps,
         shouldSplit: shouldSplit,
         splitSeconds: splitSeconds,
-        copyAudio: false,
+        audioMode: passes[i],
       );
 
-      result = await _executePass(
-        args: fallbackArgs,
+      final result = await _executePass(
+        args: args,
         totalMs: totalMs,
         onProgress: onProgress,
       );
@@ -296,9 +319,15 @@ class FfmpegMediaEngine {
       if (result.cancelled) {
         throw 'Proses kompresi dibatalkan.';
       }
-      if (!result.success) {
-        throw 'Gagal memproses video:\n${result.errorSummary}';
+      if (result.success) {
+        lastResult = result;
+        break;
       }
+      lastResult = result;
+    }
+
+    if (lastResult == null || !lastResult.success) {
+      throw 'Gagal memproses video:\n${lastResult?.errorSummary ?? "Error tidak diketahui"}';
     }
 
     final files =
